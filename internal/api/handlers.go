@@ -762,13 +762,15 @@ func (h *Handler) lastSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type apSeen struct {
-		Name       string    `json:"name"`
-		Kind       string    `json:"kind"`
-		Connected  bool      `json:"connected"`
-		LastUp     time.Time `json:"lastUp,omitzero"`
-		LastDown   time.Time `json:"lastDown,omitzero"`
-		LastIP     string    `json:"lastIp,omitempty"`
-		LastReject time.Time `json:"lastReject,omitzero"`
+		Name      string `json:"name"`
+		Kind      string `json:"kind"`
+		Connected bool   `json:"connected"`
+		// Connections は今の接続の数（connected は 1 以上か）。
+		Connections int       `json:"connections"`
+		LastUp      time.Time `json:"lastUp,omitzero"`
+		LastDown    time.Time `json:"lastDown,omitzero"`
+		LastIP      string    `json:"lastIp,omitempty"`
+		LastReject  time.Time `json:"lastReject,omitzero"`
 	}
 	type sharedSeen struct {
 		IP          string    `json:"ip"`
@@ -782,7 +784,7 @@ func (h *Handler) lastSeen(w http.ResponseWriter, r *http.Request) {
 	}{[]apSeen{}, []sharedSeen{}}
 	for _, a := range aps {
 		s := seen[a.Name]
-		out.APs = append(out.APs, apSeen{a.Name, a.Kind, s.Up, utcOrZero(s.LastUp), utcOrZero(s.LastDown), s.LastIP, utcOrZero(s.LastReject)})
+		out.APs = append(out.APs, apSeen{a.Name, a.Kind, s.Up, s.Connections, utcOrZero(s.LastUp), utcOrZero(s.LastDown), s.LastIP, utcOrZero(s.LastReject)})
 	}
 	for _, s := range shared {
 		out.Shared = append(out.Shared, sharedSeen{s.IP, s.Connections, utcOrZero(s.LastUp), utcOrZero(s.LastDown)})

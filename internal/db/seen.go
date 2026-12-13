@@ -24,18 +24,23 @@ type SeenEvent struct {
 	Shared bool
 	Kind   SeenKind
 	At     time.Time
-	// IP は接続元（AP とグループは接続の確立のときだけ、共通のブロックは確立と切断のとき）。
+	// IP は接続元。
 	IP string
+	// ByIP は、持ち主の名前がログに出ない切断（Kind は SeenDown。radsecproxy がメッセージの検証の失敗で閉じたとき）。
+	// IP から持ち主を決める。AP と Shared は見ない。
+	ByIP bool
 }
 
 // Seen は AP の接続の状態。
 type Seen struct {
-	AP         string
-	Connected  bool
-	LastUp     time.Time
-	LastDown   time.Time
-	LastIP     string
-	LastReject time.Time
+	AP string
+	// Connections は今の接続の数（1 台で 2 本張る AP や、複数の機器がつなぐグループは 2 以上になる）。Connected は 1 以上か。
+	Connections int
+	Connected   bool
+	LastUp      time.Time
+	LastDown    time.Time
+	LastIP      string
+	LastReject  time.Time
 }
 
 // LogCursor はテナントのログをどこまで読んだかを返す（まだ読んでいなければゼロ値）。
@@ -52,15 +57,24 @@ func (d *DB) LogCursor(ctx context.Context, tenantID string) (time.Time, error) 
 }
 
 // ApplySeen は出来事を時刻の順に当てて AP の接続の状態を書き換え、ログを読んだ位置を since にする（1 つのトランザクション）。
-// restarted なら（コンテナを起動し直した後は切断の行が出ないので）共通のブロックの接続の数を数え直す。
+// restarted なら（コンテナを起動し直した後は切断の行が出ないので）接続の数を 0 から数え直す。
 func (d *DB) ApplySeen(ctx context.Context, tenantID string, events []SeenEvent, since time.Time, restarted bool) error {
 	return d.tx(ctx, func(tx *sql.Tx) error {
 		if restarted {
 			if _, err := tx.ExecContext(ctx, "UPDATE shared_seen SET connections = 0 WHERE tenant_id = ?", tenantID); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, "UPDATE ap_seen SET connections = 0, connected = 0 WHERE tenant_id = ?", tenantID); err != nil {
+				return err
+			}
 		}
 		for _, e := range events {
+			if e.ByIP {
+				if err := applyDownByIP(ctx, tx, tenantID, e); err != nil {
+					return err
+				}
+				continue
+			}
 			if e.Shared {
 				if err := applySharedSeen(ctx, tx, tenantID, e); err != nil {
 					return err
@@ -73,9 +87,10 @@ func (d *DB) ApplySeen(ctx context.Context, tenantID string, events []SeenEvent,
 			var err error
 			switch e.Kind {
 			case SeenUp:
-				_, err = tx.ExecContext(ctx, "UPDATE ap_seen SET connected = 1, last_up = ?, last_ip = ? WHERE tenant_id = ? AND ap = ?", millis(e.At), e.IP, tenantID, e.AP)
+				_, err = tx.ExecContext(ctx, "UPDATE ap_seen SET connections = connections + 1, connected = 1, last_up = ?, last_ip = ? WHERE tenant_id = ? AND ap = ?", millis(e.At), e.IP, tenantID, e.AP)
 			case SeenDown:
-				_, err = tx.ExecContext(ctx, "UPDATE ap_seen SET connected = 0, last_down = ? WHERE tenant_id = ? AND ap = ?", millis(e.At), tenantID, e.AP)
+				// 右辺は書き換える前の値（残りが 1 本以上なら connected は 1 のまま）。
+				_, err = tx.ExecContext(ctx, "UPDATE ap_seen SET connections = max(connections - 1, 0), connected = connections > 1, last_down = ? WHERE tenant_id = ? AND ap = ?", millis(e.At), tenantID, e.AP)
 			case SeenReject:
 				_, err = tx.ExecContext(ctx, "UPDATE ap_seen SET last_reject = ? WHERE tenant_id = ? AND ap = ?", millis(e.At), tenantID, e.AP)
 			}
@@ -114,6 +129,23 @@ func applySharedSeen(ctx context.Context, tx *sql.Tx, tenantID string, e SeenEve
 	return err
 }
 
+// applyDownByIP は、持ち主の名前がログに出ない切断を、その IP からつないでいる持ち主に当てる。
+// 最後の接続がその IP で、今つながっている AP かグループ（最後の接続の新しいもの）。なければ共通のブロックのその IP の行。
+// どれにも当たらなければ何もしない（同じ IP の後ろに複数の AP がいるときは、取り違えることがある）。
+func applyDownByIP(ctx context.Context, tx *sql.Tx, tenantID string, e SeenEvent) error {
+	var ap string
+	err := tx.QueryRowContext(ctx, "SELECT ap FROM ap_seen WHERE tenant_id = ? AND last_ip = ? AND connections > 0 ORDER BY last_up DESC, ap LIMIT 1", tenantID, e.IP).Scan(&ap)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		_, err = tx.ExecContext(ctx, "UPDATE shared_seen SET connections = connections - 1, last_down = ? WHERE tenant_id = ? AND ip = ? AND connections > 0", millis(e.At), tenantID, e.IP)
+		return err
+	case err != nil:
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE ap_seen SET connections = connections - 1, connected = connections > 1, last_down = ? WHERE tenant_id = ? AND ap = ?", millis(e.At), tenantID, ap)
+	return err
+}
+
 // SharedSeen は共通のブロックの送信元の IP ごとの接続の状態。
 type SharedSeen struct {
 	IP string
@@ -144,7 +176,7 @@ func (d *DB) SharedSeens(ctx context.Context, tenantID string) ([]SharedSeen, er
 
 // Seen はテナントの AP の接続の状態を、AP の名前から引けるように返す。
 func (d *DB) Seen(ctx context.Context, tenantID string) (map[string]Seen, error) {
-	rows, err := d.sql.QueryContext(ctx, "SELECT ap, connected, last_up, last_down, last_ip, last_reject FROM ap_seen WHERE tenant_id = ?", tenantID)
+	rows, err := d.sql.QueryContext(ctx, "SELECT ap, connections, last_up, last_down, last_ip, last_reject FROM ap_seen WHERE tenant_id = ?", tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("list seen: %w", err)
 	}
@@ -153,9 +185,10 @@ func (d *DB) Seen(ctx context.Context, tenantID string) (map[string]Seen, error)
 	for rows.Next() {
 		var s Seen
 		var up, down, rej int64
-		if err := rows.Scan(&s.AP, &s.Connected, &up, &down, &s.LastIP, &rej); err != nil {
+		if err := rows.Scan(&s.AP, &s.Connections, &up, &down, &s.LastIP, &rej); err != nil {
 			return nil, err
 		}
+		s.Connected = s.Connections > 0
 		s.LastUp, s.LastDown, s.LastReject = fromMillis(up), fromMillis(down), fromMillis(rej)
 		out[s.AP] = s
 	}

@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
   title: radsec-edge 管理API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     radsec-edge（RadSec のエッジ）の管理API（設計概要 §12.1、§24.11、§24.14）。1.1.0 で、テナントのコンテナのひな形（`template`・`configCurrent`・
-    `Status.templates`）と、反映の任意の本文（`template`）を足した。管理モード（`EDGE_MODE=managed`）だけ待ち受ける。呼び出し側は aka-provisioner だけで、全権として扱う。
+    `Status.templates`）と、反映の任意の本文（`template`）を足した。1.2.0 で、`last-seen` の AP とグループに今の接続の数（`connections`）を足した
+    （`connected` は残す。設計概要 §24.16）。管理モード（`EDGE_MODE=managed`）だけ待ち受ける。呼び出し側は aka-provisioner だけで、全権として扱う。
 
     - 認証は mTLS。管理クライアントの証明書の SHA-256 フィンガープリントを、ピンのファイル（`EDGE_ADMIN_CLIENTS_FILE`。`SIGHUP` で読み直す）と
       照合する（CA は使わない）。証明書なし・未登録・有効期間外の接続は TLS のハンドシェイクで断る。サーバー証明書は自己署名
@@ -821,7 +822,7 @@ components:
           type: array
           items:
             type: object
-            required: [name, kind, connected]
+            required: [name, kind, connected, connections]
             properties:
               name:
                 type: string
@@ -829,6 +830,12 @@ components:
                 type: string
               connected:
                 type: boolean
+                description: 今つながっているか（connections が 1 以上）
+              connections:
+                type: integer
+                description: >-
+                  今の接続の数（1.2.0 から）。1 台で認証と Accounting の 2 本を張る AP や、複数の機器が同じ証明書でつなぐ
+                  グループは 2 以上になる。ログの接続の確立と切断の行から数え、コンテナの起動し直しで 0 に戻す
               lastUp:
                 type: string
                 format: date-time

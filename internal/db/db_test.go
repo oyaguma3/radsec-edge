@@ -39,7 +39,7 @@ func TestMigrate(t *testing.T) {
 		t.Fatalf("second Migrate = %v, %v", applied, err)
 	}
 	v, err := d.SchemaVersion(t.Context())
-	if err != nil || v != 5 {
+	if err != nil || v != 6 {
 		t.Fatalf("SchemaVersion = %d, %v", v, err)
 	}
 	// 新しい版で移行した DB は、古い版では使わない。
@@ -265,6 +265,74 @@ func TestSeen(t *testing.T) {
 	}
 }
 
+// AP とグループの接続は数で持つ。1 台で 2 本（認証と Accounting）張る AP や、複数の機器が同じ名前でつなぐグループは、
+// 1 本切れても残りがつながっている。
+func TestSeenConnections(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	if _, err := d.CreateTenant(ctx, spec("a", 20830)); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.UnixMilli(1_800_000_000_000)
+	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+	apply := func(restarted bool, ev ...SeenEvent) {
+		t.Helper()
+		if err := d.ApplySeen(ctx, "a", ev, t0, restarted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name, ap string, conns int) {
+		t.Helper()
+		s, err := d.Seen(ctx, "a")
+		if err != nil || s[ap].Connections != conns || s[ap].Connected != (conns > 0) {
+			t.Errorf("%s: %s = %+v, %v, want %d connections", name, ap, s[ap], err, conns)
+		}
+		// connected の列は「数が 1 以上」として書き続ける。
+		var flag int
+		if err := d.sql.QueryRowContext(ctx, "SELECT connected FROM ap_seen WHERE tenant_id = 'a' AND ap = ?", ap).Scan(&flag); err != nil || (flag == 1) != (conns > 0) {
+			t.Errorf("%s: connected column of %s = %d, %v", name, ap, flag, err)
+		}
+	}
+	apply(false,
+		SeenEvent{AP: "ap-1", Kind: SeenUp, At: at(0), IP: "192.0.2.1"},
+		SeenEvent{AP: "ap-1", Kind: SeenUp, At: at(1), IP: "192.0.2.1"},
+		SeenEvent{AP: "ap-1", Kind: SeenDown, At: at(2), IP: "192.0.2.1"})
+	check("two up, one down", "ap-1", 1)
+	if s, _ := d.Seen(ctx, "a"); !s["ap-1"].LastDown.Equal(at(2)) || !s["ap-1"].LastUp.Equal(at(1)) {
+		t.Errorf("times = %+v", s["ap-1"])
+	}
+	apply(false, SeenEvent{AP: "ap-1", Kind: SeenDown, At: at(3)})
+	check("both down", "ap-1", 0)
+	apply(false, SeenEvent{AP: "ap-1", Kind: SeenDown, At: at(4)})
+	check("the count does not go below zero", "ap-1", 0)
+
+	// コンテナを起動し直した後は 0 から数え直す（切断の行が出ないので）。
+	apply(false, SeenEvent{AP: "ap-1", Kind: SeenUp, At: at(5), IP: "192.0.2.1"}, SeenEvent{AP: "ap-1", Kind: SeenUp, At: at(6), IP: "192.0.2.1"},
+		SeenEvent{AP: "unifi", Kind: SeenUp, At: at(6), IP: "192.0.2.9"})
+	check("before restart", "ap-1", 2)
+	apply(true, SeenEvent{AP: "ap-1", Kind: SeenUp, At: at(10), IP: "192.0.2.1"})
+	check("after restart", "ap-1", 1)
+	check("after restart", "unifi", 0)
+
+	// 持ち主の名前が出ない切断は、その IP からつないでいる AP かグループ（最後の接続の新しいもの）に当てる。なければ共通のブロック。
+	apply(false,
+		SeenEvent{AP: "unifi", Kind: SeenUp, At: at(11), IP: "192.0.2.9"},
+		SeenEvent{AP: "unifi", Kind: SeenUp, At: at(12), IP: "192.0.2.9"},
+		SeenEvent{Shared: true, Kind: SeenUp, At: at(13), IP: "198.51.100.7"},
+		SeenEvent{ByIP: true, Kind: SeenDown, At: at(14), IP: "192.0.2.9"},
+		SeenEvent{ByIP: true, Kind: SeenDown, At: at(15), IP: "198.51.100.7"},
+		SeenEvent{ByIP: true, Kind: SeenDown, At: at(16), IP: "203.0.113.1"},  // どこにも当たらない
+		SeenEvent{ByIP: true, Kind: SeenDown, At: at(17), IP: "198.51.100.7"}) // もう 0
+	check("closed by ip", "unifi", 1)
+	check("closed by ip", "ap-1", 1)
+	if s, _ := d.Seen(ctx, "a"); !s["unifi"].LastDown.Equal(at(14)) {
+		t.Errorf("unifi = %+v", s["unifi"])
+	}
+	if sh, _ := d.SharedSeens(ctx, "a"); len(sh) != 1 || sh[0].Connections != 0 || !sh[0].LastDown.Equal(at(15)) {
+		t.Errorf("shared = %+v", sh)
+	}
+}
+
 // 共通のブロックの接続は送信元の IP ごとに数え、コンテナを起動し直したら数え直し、テナントごとに上限まで残す。
 func TestSharedSeen(t *testing.T) {
 	d := open(t)
@@ -449,11 +517,12 @@ func TestMigrate0003KeepsRows(t *testing.T) {
 	if c, _ := d.CRL(ctx, "t"); c.PEM != "crl" || c.Number != "7" || c.CAID != "" {
 		t.Errorf("crl = %+v", c)
 	}
-	if s, _ := d.Seen(ctx, "t"); !s["ap-1"].Connected {
+	// 接続の記録は残るが、接続の数は 0 から数え直す（移行 0006。ログを読んだ位置を消して、コンテナの起動から読み直す）。
+	if s, _ := d.Seen(ctx, "t"); s["ap-1"].LastIP != "192.0.2.1" || s["ap-1"].Connections != 0 || s["ap-1"].Connected {
 		t.Errorf("seen = %+v", s)
 	}
-	if c, _ := d.LogCursor(ctx, "t"); c.IsZero() {
-		t.Error("cursor lost")
+	if c, _ := d.LogCursor(ctx, "t"); !c.IsZero() {
+		t.Errorf("the log cursor is kept: %v", c)
 	}
 	// 新しいポートの範囲を受け、外は断る。
 	if _, err := d.CreateTenant(ctx, spec("u", 21999)); err != nil {

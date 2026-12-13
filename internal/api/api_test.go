@@ -443,8 +443,27 @@ func TestApplyFlow(t *testing.T) {
 	expect(t, "bad lines", e.do(t, "GET", "/tenants/1/logs?lines=1001", nil, nil), 400, "VALIDATION")
 	seen := e.do(t, "GET", "/tenants/1/last-seen", nil, nil)
 	expect(t, "last seen", seen, 200, "")
-	if aps := seen.body["aps"].([]any); len(aps) != 1 || aps[0].(map[string]any)["name"] != "ap-001" {
+	if aps := seen.body["aps"].([]any); len(aps) != 1 || aps[0].(map[string]any)["name"] != "ap-001" ||
+		aps[0].(map[string]any)["connected"] != false || aps[0].(map[string]any)["connections"] != float64(0) {
 		t.Errorf("last-seen: %s", seen.raw)
+	}
+	// 接続は数で返す（1 台で 2 本張る AP は、1 本切れても接続中）。
+	const seenUp = " x: tlsservernew: TLS connection from 192.0.2.7, client tenant-a-ap-001, subject CN=tenant-a-ap-001, TLSv1.3 up\n"
+	// コンテナの起動より後の行だけを今の接続として数える。
+	started := time.Date(2027, 1, 15, 7, 59, 0, 0, time.UTC)
+	e.agent.Containers["1"].StartedAt = started
+	e.svc.ForgetAgentStatus()
+	line := func(sec int, text string) string {
+		return started.Add(time.Duration(sec)*time.Second).Format(time.RFC3339Nano) + text
+	}
+	e.agent.LogsText["1"] = line(1, seenUp) + line(2, seenUp) + line(3, seenUp) +
+		line(4, " x: tlsserverrd: connection from 192.0.2.7, client tenant-a-ap-001 lost\n")
+	if err := e.svc.RefreshLastSeen(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	seen = e.do(t, "GET", "/tenants/1/last-seen", nil, nil)
+	if ap := seen.body["aps"].([]any)[0].(map[string]any); ap["connected"] != true || ap["connections"] != float64(2) || ap["lastIp"] != "192.0.2.7" {
+		t.Errorf("last-seen with two connections: %s", seen.raw)
 	}
 
 	// 停止しているテナントは反映も再起動もできない。
